@@ -11,6 +11,19 @@
 
 namespace runtime_log_recorder
 {
+namespace
+{
+// "prefix/interface" == loaned.get_name() without allocating (get_name builds a new string).
+bool same_name(const hardware_interface::LoanedStateInterface & loaned, const std::string & name)
+{
+  const auto & prefix = loaned.get_prefix_name();
+  const auto & interface = loaned.get_interface_name();
+  return name.size() == prefix.size() + 1 + interface.size() &&
+    name.compare(0, prefix.size(), prefix) == 0 && name[prefix.size()] == '/' &&
+    name.compare(prefix.size() + 1, interface.size(), interface) == 0;
+}
+}  // namespace
+
 
 using controller_interface::CallbackReturn;
 using controller_interface::InterfaceConfiguration;
@@ -76,14 +89,20 @@ CallbackReturn RecorderController::on_configure(const rclcpp_lifecycle::State &)
 
 CallbackReturn RecorderController::on_activate(const rclcpp_lifecycle::State &)
 {
-  // Runs in the update thread on Humble: only pointer resolution, no allocation (capacity reserved).
+  // Runs in the 1 kHz update thread on Humble: pointer resolution only, no heap allocation
+  // (sources_ capacity reserved at configure; names compared without building strings).
+  // controller_manager assigns INDIVIDUAL interfaces in configuration order, so position i is
+  // tried first and the full search only runs on a mismatch (ELECTRI-277).
   sources_.clear();
-  for (const auto & name : interfaces_) {
+  for (size_t i = 0; i < interfaces_.size(); ++i) {
+    const auto & name = interfaces_[i];
     const hardware_interface::LoanedStateInterface * found = nullptr;
-    for (const auto & loaned : state_interfaces_) {
-      if (loaned.get_name() == name) {
-        found = &loaned;
-        break;
+    if (i < state_interfaces_.size() && same_name(state_interfaces_[i], name)) {
+      found = &state_interfaces_[i];
+    }
+    for (size_t j = 0; found == nullptr && j < state_interfaces_.size(); ++j) {
+      if (same_name(state_interfaces_[j], name)) {
+        found = &state_interfaces_[j];
       }
     }
     if (found == nullptr) {
