@@ -3,8 +3,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -13,6 +16,26 @@
 #include "lifecycle_msgs/msg/state.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "runtime_log_recorder/recorder_controller.hpp"
+
+namespace
+{
+thread_local bool g_count_allocations = false;  // this test thread only (DDS threads allocate too)
+std::atomic<size_t> g_allocations{0};
+}  // namespace
+
+// Counts heap allocations while g_count_allocations is set (binding runs in the RT thread).
+void * operator new(std::size_t size)
+{
+  if (g_count_allocations) {
+    ++g_allocations;
+  }
+  if (void * memory = std::malloc(size == 0 ? 1 : size)) {
+    return memory;
+  }
+  throw std::bad_alloc();
+}
+void operator delete(void * memory) noexcept { std::free(memory); }
+void operator delete(void * memory, std::size_t) noexcept { std::free(memory); }
 
 namespace
 {
@@ -135,5 +158,56 @@ TEST_F(RecorderTest, MissingSharedMemoryOnlyDisablesRecording)
 TEST_F(RecorderTest, RejectsEmptyOrDuplicateInterfaceLists)
 {
   ASSERT_NE(controller_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+}
+TEST_F(RecorderTest, LargeListAssignedInConfigurationOrderRecordsEveryField)
+{
+  // ELECTRI-277: controller_manager assigns INDIVIDUAL interfaces in configuration order; the
+  // field list has ~360 entries and binding runs in the RT thread.
+  constexpr size_t count = 400;
+  std::vector<double> values(count);
+  std::vector<hardware_interface::StateInterface> handles;
+  std::vector<std::string> names;
+  handles.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    values[i] = static_cast<double>(i);
+    handles.emplace_back("module_" + std::to_string(i), "value", &values[i]);
+    names.push_back(handles.back().get_name());
+  }
+  controller_->get_node()->set_parameter(rclcpp::Parameter("interfaces", names));
+  controller_->get_node()->set_parameter(rclcpp::Parameter("slots", 128));
+  ASSERT_EQ(controller_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  std::vector<hardware_interface::LoanedStateInterface> loaned;
+  for (auto & handle : handles) {
+    loaned.emplace_back(handle);
+  }
+  controller_->assign_interfaces({}, std::move(loaned));
+  const rclcpp_lifecycle::State inactive;  // constructing a State allocates (lifecycle mutex map)
+  g_allocations = 0;
+  g_count_allocations = true;
+  const auto result = controller_->on_activate(inactive);
+  g_count_allocations = false;
+  ASSERT_EQ(result, controller_interface::CallbackReturn::SUCCESS);
+  EXPECT_EQ(g_allocations.load(), 0u);
+  controller_->update(rclcpp::Time(1000000), rclcpp::Duration::from_nanoseconds(1000000));
+  const auto segment = read_segment(controller_->segment_name());
+  for (size_t i = 0; i < count; i += 37) {
+    EXPECT_DOUBLE_EQ(segment.value(1, i), static_cast<double>(i));
+  }
+  controller_->on_deactivate(rclcpp_lifecycle::State{});
+  shm_unlink(controller_->segment_name().c_str());
+}
+
+TEST_F(RecorderTest, MissingAssignedInterfaceFailsActivation)
+{
+  controller_->get_node()->set_parameter(rclcpp::Parameter(
+    "interfaces", std::vector<std::string>{"left_joint1/position", "left_joint1/status_wordx"}));
+  controller_->get_node()->set_parameter(rclcpp::Parameter("slots", 128));
+  ASSERT_EQ(controller_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  std::vector<hardware_interface::LoanedStateInterface> loaned;
+  loaned.emplace_back(position_);
+  loaned.emplace_back(status_);
+  controller_->assign_interfaces({}, std::move(loaned));
+  EXPECT_NE(controller_->get_node()->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  shm_unlink(controller_->segment_name().c_str());
 }
 }  // namespace
